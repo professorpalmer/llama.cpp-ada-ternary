@@ -1,5 +1,10 @@
 #include "wddm.cuh"
 
+#include <cstdio>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
+
 #if defined(_WIN32)
 
 #ifndef NOMINMAX
@@ -60,11 +65,36 @@ bool ggml_cuda_wddm_query(const char * luid8, uint64_t * budget, uint64_t * dedi
     return true;
 }
 
+void ggml_cuda_host_memory_note(char * buf, size_t n) {
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (n == 0 || !GlobalMemoryStatusEx(&ms)) {
+        if (n > 0) { buf[0] = 0; }
+        return;
+    }
+    snprintf(buf, n, "system memory: commit %llu of %llu MiB in use (RAM + page file), RAM %llu MiB free of %llu MiB",
+             (unsigned long long) ((ms.ullTotalPageFile - ms.ullAvailPageFile) >> 20), (unsigned long long) (ms.ullTotalPageFile >> 20),
+             (unsigned long long) (ms.ullAvailPhys >> 20), (unsigned long long) (ms.ullTotalPhys >> 20));
+}
+
 #else
 
 bool ggml_cuda_wddm_query(const char * luid8, uint64_t * budget, uint64_t * dedicated, uint64_t * shared) {
     (void) luid8; (void) budget; (void) dedicated; (void) shared;
     return false;
+}
+
+void ggml_cuda_host_memory_note(char * buf, size_t n) {
+    if (n == 0) {
+        return;
+    }
+    buf[0] = 0;
+#if defined(__linux__)
+    const long pg = sysconf(_SC_PAGESIZE), av = sysconf(_SC_AVPHYS_PAGES), tot = sysconf(_SC_PHYS_PAGES);
+    if (pg > 0 && av >= 0 && tot > 0) {
+        snprintf(buf, n, "system memory: RAM %lld MiB free of %lld MiB", (long long) av * pg >> 20, (long long) tot * pg >> 20);
+    }
+#endif
 }
 
 #endif

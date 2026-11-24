@@ -467,6 +467,15 @@ int llama_server(common_params & params, int argc, char ** argv) {
             if (ctx_http.thread.joinable()) {
                 ctx_http.thread.join();
             }
+            common_host_commit hc;
+            if (common_host_commit_get(hc)) {
+                SRV_ERR("system memory: the load reached %lld MiB of commit; this process can commit %lld MiB (system commit limit %lld MiB = RAM + page file, %lld MiB free now%s); RAM %lld MiB free\n",
+                        (long long) hc.proc_peak_mib, (long long) hc.avail_mib, (long long) hc.sys_limit_mib, (long long) hc.sys_free_mib,
+                        hc.job_limit_mib > 0 ? string_format("; job limit %lld MiB", (long long) hc.job_limit_mib).c_str() : "", (long long) hc.ram_free_mib);
+                if (hc.proc_peak_mib + 256 >= hc.avail_mib || hc.sys_free_mib < 2048 || hc.ram_free_mib < 2048) {
+                    SRV_ERR("%s", "not enough system memory is a likely cause. On Windows GPU memory also takes system commit, and the K/V cells in system RAM take pinned RAM. Close other programs, or use a smaller -c / --cache-ram, or more --kv-vram-cells\n");
+                }
+            }
             SRV_ERR("%s", "exiting due to model loading error\n");
             return 1;
         }
@@ -475,6 +484,14 @@ int llama_server(common_params & params, int argc, char ** argv) {
         ctx_http.is_ready.store(true);
 
         SRV_INF("%s", "model loaded\n");
+        {
+            // the first requests take about 1.3 GiB more commit (output buffers, graphs): warn when that is not free
+            common_host_commit hc;
+            if (common_host_commit_get(hc) && hc.avail_mib - hc.proc_now_mib < 2048) {
+                SRV_WRN("low system memory: %lld MiB of commit is left for this process (it holds %lld MiB; system commit limit %lld MiB = RAM + page file). Requests can fail with out of memory. Close other programs or let Windows manage the page file size\n",
+                        (long long) (hc.avail_mib - hc.proc_now_mib), (long long) hc.proc_now_mib, (long long) hc.sys_limit_mib);
+            }
+        }
 
         shutdown_handler = [&](int) {
             mcp_mgr.shutdown();

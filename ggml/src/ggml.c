@@ -1699,7 +1699,17 @@ struct ggml_context * ggml_init(struct ggml_init_params params) {
         /*.objects_end        =*/ NULL,
     };
 
-    GGML_ASSERT(ctx->mem_buffer != NULL);
+    if (ctx->mem_buffer == NULL) {
+#if defined(_WIN32)
+        MEMORYSTATUSEX ms;
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            GGML_ABORT("not enough system memory: %zu MiB could not be allocated (system commit %llu MiB free of %llu MiB = RAM + page file; RAM %llu MiB free). On Windows GPU memory also takes system commit. Close other programs, let Windows manage the page file size, or use a smaller context",
+                       mem_size >> 20, (unsigned long long) (ms.ullAvailPageFile >> 20), (unsigned long long) (ms.ullTotalPageFile >> 20), (unsigned long long) (ms.ullAvailPhys >> 20));
+        }
+#endif
+        GGML_ABORT("not enough system memory: %zu MiB could not be allocated", mem_size >> 20);
+    }
 
     GGML_ASSERT_ALIGNED(ctx->mem_buffer);
 

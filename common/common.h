@@ -76,6 +76,19 @@ struct common_cpu_params {
 int32_t common_cpu_get_num_physical_cores();
 int32_t common_cpu_get_num_math();
 
+// Commit (RAM + page file) of this process, Windows only. GPU memory also takes system commit there.
+// avail_mib = own commit + free system commit, or the job object limit when lower.
+struct common_host_commit {
+    int64_t proc_now_mib  = 0;   // commit of this process now
+    int64_t proc_peak_mib = 0;   // its peak commit
+    int64_t sys_free_mib  = 0;   // free system commit
+    int64_t sys_limit_mib = 0;   // system commit limit (RAM + page file)
+    int64_t ram_free_mib  = 0;
+    int64_t job_limit_mib = 0;   // 0 = no job limit
+    int64_t avail_mib     = 0;
+};
+bool common_host_commit_get(common_host_commit & out);
+
 //
 // Common params
 //

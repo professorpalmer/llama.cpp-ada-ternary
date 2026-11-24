@@ -1197,6 +1197,17 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
         // clear the error
         (void)cudaGetLastError();
         GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: cudaMalloc failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
+#if defined(_WIN32)
+        if (err == cudaErrorMemoryAllocation) {
+            // on Windows GPU memory also takes system commit: the commit limit gives this error while the card has room
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            char note[256];
+            ggml_cuda_host_memory_note(note, sizeof(note));
+            GGML_LOG_ERROR("%s: device %d: %zu MiB free of %zu MiB; %s. On Windows GPU memory also takes system commit (RAM + page file)\n",
+                __func__, buft_ctx->device, free_b >> 20, total_b >> 20, note);
+        }
+#endif
         return nullptr;
     }
 
@@ -1651,10 +1662,26 @@ static ggml_backend_buffer_t ggml_backend_cuda_tier_alloc(ggml_backend_buffer_ty
         }
         const size_t len = (q - p) * gran;
         CUmemGenericAllocationHandle h;
-        r = in_vram[p] ? cuMemCreate(&h, len, &pd, 0) : ggml_cuda_hostmem_create(&h, len, physical);
+        // GGML_CUDA_TEST_HOST_LIMIT_MIB=N (test only): pinned host pages past N MiB in this process fail as out of memory (a PC with little free RAM)
+        static const int64_t test_host_limit = [] { const char * e = getenv("GGML_CUDA_TEST_HOST_LIMIT_MIB"); return e ? (int64_t) atoll(e) << 20 : (int64_t) -1; }();
+        static std::atomic<int64_t> test_host_used { 0 };
+        if (!in_vram[p] && test_host_limit >= 0 && test_host_used.load() + (int64_t) len > test_host_limit) {
+            r = CUDA_ERROR_OUT_OF_MEMORY;
+        } else {
+            r = in_vram[p] ? cuMemCreate(&h, len, &pd, 0) : ggml_cuda_hostmem_create(&h, len, physical);
+            if (r == CUDA_SUCCESS && !in_vram[p]) {
+                test_host_used += (int64_t) len;
+            }
+        }
         if (r != CUDA_SUCCESS) {
             const char * es = nullptr; cuGetErrorString(r, &es);
             GGML_LOG_ERROR("%s: cuMemCreate(%s, %.1f MiB) failed: %s\n", __func__, in_vram[p] ? "vram" : "host", len/1048576.0, es ? es : "?");
+            if (!in_vram[p] && r == CUDA_ERROR_OUT_OF_MEMORY) {
+                char note[256];
+                ggml_cuda_host_memory_note(note, sizeof(note));
+                GGML_LOG_ERROR("%s: not enough system memory for the K/V cells in system RAM: this buffer needs %.1f MiB of pinned system RAM in all (%s). Close other programs, use a smaller window, or keep more cells in VRAM\n",
+                    __func__, (double) (n_pages - n_vram) * gran / 1048576.0, note);
+            }
             if (!in_vram[p] && (r == CUDA_ERROR_INVALID_VALUE || r == CUDA_ERROR_NOT_SUPPORTED)) {
                 GGML_LOG_ERROR("%s: this NVIDIA driver can not map system RAM into the tiered K/V cache "
                     "(cuMemCreate refuses the host location types): update the NVIDIA driver to 580 or newer\n", __func__);

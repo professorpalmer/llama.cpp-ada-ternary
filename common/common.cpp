@@ -41,6 +41,7 @@
 #endif
 #include <locale>
 #include <windows.h>
+#include <psapi.h>
 #include <string.h>
 #include <fcntl.h>
 #include <io.h>
@@ -225,6 +226,40 @@ int32_t common_cpu_get_num_math() {
     return phy_cpus * std::min(smt_factor, 2);
 #endif
     return common_cpu_get_num_physical_cores();
+}
+
+bool common_host_commit_get(common_host_commit & out) {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) {
+        return false;
+    }
+    PROCESS_MEMORY_COUNTERS_EX pmc;
+    pmc.cb = sizeof(pmc);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *) &pmc, sizeof(pmc))) {
+        return false;
+    }
+    out.proc_now_mib  = (int64_t) (pmc.PrivateUsage >> 20);
+    out.proc_peak_mib = (int64_t) (pmc.PeakPagefileUsage >> 20);
+    out.sys_free_mib  = (int64_t) (ms.ullAvailPageFile >> 20);
+    out.sys_limit_mib = (int64_t) (ms.ullTotalPageFile >> 20);
+    out.ram_free_mib  = (int64_t) (ms.ullAvailPhys >> 20);
+    out.job_limit_mib = 0;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl = {};
+    if (QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &jl, sizeof(jl), NULL) &&
+        (jl.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY)) {
+        out.job_limit_mib = (int64_t) (jl.ProcessMemoryLimit >> 20);
+    }
+    out.avail_mib = out.proc_now_mib + out.sys_free_mib;
+    if (out.job_limit_mib > 0) {
+        out.avail_mib = std::min(out.avail_mib, out.job_limit_mib);
+    }
+    return true;
+#else
+    (void) out;
+    return false;
+#endif
 }
 
 // Helper for setting process priority

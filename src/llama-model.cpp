@@ -1635,8 +1635,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         split_sum += splits[i];
         splits[i] = split_sum;
     }
-    for (size_t i = 0; i < n_devices(); ++i) {
-        splits[i] /= split_sum;
+    if (n_devices() > 0 && !(split_sum > 0.0f)) {
+        // a full card reports 0 bytes free (issue #17: a second model on a card that another program also uses); 0/0 gave NaN split points and an out-of-range device index
+        LLAMA_LOG_WARN("%s: the devices report no free memory: the layers are split in equal parts\n", __func__);
+        for (size_t i = 0; i < n_devices(); ++i) {
+            splits[i] = float(i + 1) / n_devices();
+        }
+    } else {
+        for (size_t i = 0; i < n_devices(); ++i) {
+            splits[i] /= split_sum;
+        }
     }
 
     const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
