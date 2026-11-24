@@ -1315,8 +1315,17 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
         // tool_choice "none": text only; the grammar excludes the call openers (the parse rule still takes the rest
         // as text, so a reply never fails to parse)
         if (block_calls) {
-            return generation_prompt +
-                   (reasoning << p.content(p.until_one_of({ "<tool_call>", "<function=" }) + p.gbnf(p.rest(), "")));
+            auto text = p.until_one_of({ "<tool_call>", "<function=" }) + p.gbnf(p.rest(), "");
+            if (supports_reasoning && extract_reasoning) {
+                // the answer starts with a visible character: a model whose first choice was the (blocked) call
+                // would otherwise end the turn with an empty answer (4 of 20 with a call in the history). The think
+                // block must then end with its own "</think>" (no early-end alternative), so the rule can not be met
+                // inside the think block.
+                auto strict_reasoning = p.optional("<think>" + p.space() + p.reasoning(p.until("</think>")) + p.literal("</think>"));
+                auto first            = p.gbnf(p.optional(p.any()), "[^< \\t\\r\\n]");
+                return generation_prompt + (strict_reasoning << p.content(first + text));
+            }
+            return generation_prompt + (reasoning << p.content(text));
         }
 
         // Content only parser

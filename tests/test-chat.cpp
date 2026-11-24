@@ -6905,6 +6905,11 @@ static void test_tool_choice_required_none_bounded() {
                 if (!res2.success) {
                     throw std::runtime_error(where + ": none: a text answer was rejected at byte " + std::to_string(res2.matched_bytes));
                 }
+                auto grammar3 = build_grammar(none.grammar);   // an empty answer must not end the turn
+                auto res3     = match_string_detailed(none.generation_prompt + (thinking ? "Weather.\n</think>\n\n" : ""), grammar3.get());
+                if (res3.success) {
+                    throw std::runtime_error(where + ": none: an empty answer was accepted");
+                }
             }
             {   // the history case: an earlier tool call and its result
                 common_chat_templates_inputs h = inputs;
