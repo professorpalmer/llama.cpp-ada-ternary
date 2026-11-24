@@ -6887,8 +6887,36 @@ static void test_tool_choice_required_none_bounded() {
             if (none.prompt.find("get_weather") != std::string::npos || none.prompt.find("<tools>") != std::string::npos) {
                 throw std::runtime_error(where + ": none: the prompt shows the tool definitions");
             }
-            if (!none.grammar.empty()) {
-                throw std::runtime_error(where + ": none: expected no grammar");
+            // with a tool call in the history the model can still copy the call format: the grammar blocks it
+            if (none.grammar.empty() || none.grammar_lazy) {
+                throw std::runtime_error(where + ": none: expected a non-lazy grammar that blocks a call");
+            }
+            {
+                auto grammar = build_grammar(none.grammar);
+                auto res     = match_string_detailed(none.generation_prompt + (thinking ? "Weather.\n</think>\n\n" : "") +
+                    "<tool_call>\n<function=get_weather>\n<parameter=city>\nIzmir\n</parameter>\n</function>\n</tool_call>",
+                    grammar.get());
+                if (res.success || res.incomplete) {
+                    throw std::runtime_error(where + ": none: a raw tool call was accepted by the grammar");
+                }
+                auto grammar2 = build_grammar(none.grammar);
+                auto res2     = match_string_detailed(none.generation_prompt + (thinking ? "Weather.\n</think>\n\n" : "") +
+                    "I can not look up the weather now. In Izmir it is usually sunny <b>in summer</b>.", grammar2.get());
+                if (!res2.success) {
+                    throw std::runtime_error(where + ": none: a text answer was rejected at byte " + std::to_string(res2.matched_bytes));
+                }
+            }
+            {   // the history case: an earlier tool call and its result
+                common_chat_templates_inputs h = inputs;
+                common_chat_msg call = simple_assist_msg("", "", "get_weather", "{\"city\": \"Izmir\"}");
+                common_chat_msg result; result.role = "tool"; result.tool_name = "get_weather"; result.tool_call_id = "call0";
+                result.content = "sunny, 24 C";
+                common_chat_msg next; next.role = "user"; next.content = "And in Ankara?";
+                h.messages = { msg, call, result, next };
+                auto hist  = common_chat_templates_apply(tmpls.get(), h);
+                if (hist.grammar.empty() || hist.prompt.find("<tools>") != std::string::npos) {
+                    throw std::runtime_error(where + ": none (history): expected a blocking grammar and no tool definitions");
+                }
             }
             inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
             auto aut           = common_chat_templates_apply(tmpls.get(), inputs);

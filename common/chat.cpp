@@ -1196,7 +1196,11 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = inputs.json_schema.is_object() && !inputs.json_schema.empty();
     auto extract_reasoning   = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
-    auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    // tool_choice "none": the tool definitions are not shown (common_chat_templates_apply_jinja), but a chat with tool
+    // calls in its history still shows the call format, and the model can copy it. So the grammar blocks the start
+    // of a call: the answer is text.
+    auto block_calls         = !has_response_format && inputs.grammar.empty() && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE;
+    auto include_grammar     = has_response_format || block_calls || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
 
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
@@ -1306,6 +1310,13 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
             }
             return generation_prompt +
                    (reasoning << preamble << tool_calls);
+        }
+
+        // tool_choice "none": text only; the grammar excludes the call openers (the parse rule still takes the rest
+        // as text, so a reply never fails to parse)
+        if (block_calls) {
+            return generation_prompt +
+                   (reasoning << p.content(p.until_one_of({ "<tool_call>", "<function=" }) + p.gbnf(p.rest(), "")));
         }
 
         // Content only parser
