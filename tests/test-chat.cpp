@@ -6818,6 +6818,104 @@ static void test_template_generation_prompt() {
 }
 
 // Test the developer role to system workaround with a simple mock template
+// Kintsugi-27B issue #15 (Qwen3-Coder XML tool calls):
+//  - tool_choice "required": the grammar forbids the end of the turn before a call, so the free text before the call
+//    must be bounded, else a model that wants to answer in text never stops. A text of more than 1024 characters
+//    with no call must be rejected; a short preamble + a call must be accepted.
+//  - tool_choice "none": the tool definitions must not be shown to the model (else it writes a raw call).
+static void test_tool_choice_required_none_bounded() {
+    for (const char * path : { "models/templates/Kintsugi-27B.jinja", "models/templates/Qwen3.5-4B.jinja" }) {
+        auto tmpls = read_templates(path);
+        for (bool thinking : { false, true }) {
+            common_chat_templates_inputs inputs;
+            common_chat_msg              msg;
+            msg.role                = "user";
+            msg.content             = "Hi there!";
+            inputs.messages         = { msg };
+            inputs.tools            = { get_weather_tool, python_tool };
+            inputs.tool_choice      = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+            inputs.enable_thinking  = thinking;
+            inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+
+            auto params = common_chat_templates_apply(tmpls.get(), inputs);
+            if (params.grammar.empty() || params.grammar_lazy) {
+                throw std::runtime_error(std::string(path) + ": required: expected a non-lazy grammar");
+            }
+            const std::string think = thinking ? "The user greets me.
+</think>
+
+" : "";
+            std::string text;
+            while (text.size() < 1100) {
+                text += "Hi there! How can I help you today? ";
+            }
+            // a long text with no call: rejected inside the bound (not "matched all, expects more")
+            {
+                auto grammar = build_grammar(params.grammar);
+                auto res     = match_string_detailed(think + text, grammar.get());
+                if (res.success || res.incomplete || res.matched_bytes > think.size() + 1024) {
+                    throw std::runtime_error(std::string(path) + (thinking ? " (thinking)" : "") +
+                        ": required: a text of " + std::to_string(text.size()) + " characters with no call was not rejected"
+                        " within 1024 characters (matched " + std::to_string(res.matched_bytes) + " bytes, incomplete " +
+                        std::to_string(res.incomplete) + ")");
+                }
+            }
+            // a short preamble + a call: accepted
+            {
+                auto grammar = build_grammar(params.grammar);
+                auto res     = match_string_detailed(think +
+                    "Let me check the weather.
+"
+                    "<tool_call>
+<function=get_weather>
+<parameter=city>
+Izmir
+</parameter>
+</function>
+</tool_call>",
+                    grammar.get());
+                if (!res.success) {
+                    throw std::runtime_error(std::string(path) + (thinking ? " (thinking)" : "") +
+                        ": required: a short preamble + a call was rejected at byte " + std::to_string(res.matched_bytes) +
+                        " (expected " + res.expected_description + ")");
+                }
+            }
+            // a call with no preamble: accepted
+            {
+                auto grammar = build_grammar(params.grammar);
+                auto res     = match_string_detailed(think +
+                    "<tool_call>
+<function=python>
+<parameter=code>
+print(1)
+</parameter>
+</function>
+</tool_call>",
+                    grammar.get());
+                if (!res.success) {
+                    throw std::runtime_error(std::string(path) + ": required: a call with no preamble was rejected");
+                }
+            }
+
+            // tool_choice "none": no tool definitions in the prompt; "auto": they are there (sanity)
+            inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
+            auto none          = common_chat_templates_apply(tmpls.get(), inputs);
+            if (none.prompt.find("get_weather") != std::string::npos || none.prompt.find("<tools>") != std::string::npos) {
+                throw std::runtime_error(std::string(path) + ": none: the prompt shows the tool definitions");
+            }
+            if (!none.grammar.empty()) {
+                throw std::runtime_error(std::string(path) + ": none: expected no grammar");
+            }
+            inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
+            auto aut           = common_chat_templates_apply(tmpls.get(), inputs);
+            if (aut.prompt.find("get_weather") == std::string::npos) {
+                throw std::runtime_error(std::string(path) + ": auto: the prompt does not show the tool definitions");
+            }
+        }
+    }
+    std::cout << "[chat] tool_choice required (bounded preamble) / none (no tool definitions): PASS" << std::endl;
+}
+
 static void test_developer_role_to_system_workaround() {
     LOG_DBG("%s\n", __func__);
 
@@ -7235,6 +7333,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_thinking_retention();
         test_deepseek_v4_tool_result_ordering();
         test_template_generation_prompt();
+        test_tool_choice_required_none_bounded();
         test_reasoning_effort_caps();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_budget_message_per_request();

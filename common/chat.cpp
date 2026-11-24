@@ -1296,8 +1296,16 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
             auto calls      = inputs.parallel_tool_calls ? tool_call_first + p.zero_or_more(tool_call) : tool_call_first;
             auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(calls, min_calls, 1));
 
+            // tool_choice "required": the grammar does not allow the end of the turn before a call, so free text
+            // before the call must be bounded, else a model that wants to answer in text ("Hi there!") can not stop
+            // and writes text without end. The grammar allows a short preamble (no '<', at most 1024 characters)
+            // and then only the call; the parse rule is unchanged.
+            auto preamble = p.content(p.until_one_of(tool_call_starts));
+            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+                preamble = p.content(p.gbnf(p.until_one_of(tool_call_starts), "[^<]{0,1024}"));
+            }
             return generation_prompt +
-                   (reasoning << p.content(p.until_one_of(tool_call_starts)) << tool_calls);
+                   (reasoning << preamble << tool_calls);
         }
 
         // Content only parser
@@ -3600,7 +3608,11 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
 static common_chat_params common_chat_templates_apply_jinja(const struct common_chat_templates *        tmpls,
                                                             const struct common_chat_templates_inputs & inputs) {
     autoparser::generation_params params;
-    params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
+    // tool_choice "none": the model can not call a tool, so it is not shown the tool definitions (else it writes a
+    // call that the content-only parser returns as raw text). As upstream PR #30434 (frozenblade1224).
+    if (inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
+        params.tools = common_chat_tools_to_json_oaicompat(inputs.tools);
+    }
     const auto & tmpl =
         params.tools.is_array() && tmpls->template_tool_use ? *tmpls->template_tool_use : *tmpls->template_default;
     const auto & src             = tmpl.source();
