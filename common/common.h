@@ -670,6 +670,9 @@ struct common_params {
     std::string              reasoning_effort_fallback = "medium";
     // server: with thinking on, raise a client output cap below this (0 = off)
     int32_t reasoning_max_tokens_floor = 0;
+    // server: with thinking on, a client output cap of at least this (and below the floor) is kept, and the request's
+    // reasoning budget becomes the cap minus 1024 (0 = off: every cap below the floor is raised)
+    int32_t reasoning_max_tokens_honor = 0;
     bool prefill_assistant = true; // if true, any trailing assistant message will be prefilled into the response
     int sleep_idle_seconds = -1;   // if >0, server will sleep after this many seconds of idle time
 

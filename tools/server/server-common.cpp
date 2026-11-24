@@ -1416,6 +1416,19 @@ json oaicompat_chat_params_parse(
             if (llama_params.contains(key) && llama_params.at(key).is_number_integer()) {
                 const int v = llama_params.at(key).get<int>();
                 if (v > 0 && v < opt.reasoning_max_tokens_floor) {
+                    if (opt.reasoning_max_tokens_honor > 0 && v >= opt.reasoning_max_tokens_honor) {
+                        // --reasoning-max-tokens-honor: an explicit cap of this size is kept. The thinking must then
+                        // end in time: this request's reasoning budget is at most the cap minus 1024 tokens (the
+                        // budget message ends the thinking), so the answer always has room.
+                        const int want   = std::max(0, v - 1024);
+                        const int budget = json_value(llama_params, "reasoning_budget_tokens", -1);
+                        if (budget < 0 || budget > want) {
+                            llama_params["reasoning_budget_tokens"] = want;
+                        }
+                        SRV_INF("%s %d kept (thinking on, --reasoning-max-tokens-honor): reasoning budget %d\n", key, v,
+                                llama_params["reasoning_budget_tokens"].get<int>());
+                        continue;
+                    }
                     SRV_INF("%s %d raised to %d (thinking on, --reasoning-max-tokens-floor)\n", key, v, opt.reasoning_max_tokens_floor);
                     llama_params[key] = opt.reasoning_max_tokens_floor;
                 }

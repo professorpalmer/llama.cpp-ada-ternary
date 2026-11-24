@@ -6933,6 +6933,63 @@ static void test_tool_choice_required_none_bounded() {
     std::cout << "[chat] tool_choice required (bounded preamble) / none (no tool definitions): PASS" << std::endl;
 }
 
+// Kintsugi-27B v1.1.6 (#15, max_tokens with thinking on): --reasoning-max-tokens-floor raises small client caps; with
+// --reasoning-max-tokens-honor N a cap of N or more (below the floor) is kept and the request's reasoning budget becomes
+// the cap minus 1024, so the thinking ends in time and the answer has room.
+static void test_reasoning_max_tokens_honor() {
+    LOG_DBG("%s\n", __func__);
+    for (const char * path : { "models/templates/Kintsugi-27B.jinja", "models/templates/Qwen-Qwen3-0.6B.jinja" }) {
+        auto parse = [&](json extra, int honor, bool thinking = true) {
+            server_chat_params opt;
+            opt.tmpls                      = read_templates(path);
+            opt.use_jinja                  = true;
+            opt.enable_thinking            = thinking;
+            opt.reasoning_budget           = 20480;
+            opt.reasoning_format           = COMMON_REASONING_FORMAT_NONE;
+            opt.reasoning_max_tokens_floor = 24576;
+            opt.reasoning_max_tokens_honor = honor;
+            json body = { { "messages", json::array({ json{ { "role", "user" }, { "content", "hello" } } }) } };
+            for (const auto & item : extra.items()) {
+                body[item.key()] = item.value();
+            }
+            std::vector<raw_buffer> out_files;
+            return oaicompat_chat_params_parse(body, opt, out_files);
+        };
+        auto expect = [&](const char * what, const json & p, const char * key, int cap, int budget) {
+            const int got_cap    = p.contains(key) ? p.at(key).get<int>() : -999;
+            const int got_budget = p.contains("reasoning_budget_tokens") ? p.at("reasoning_budget_tokens").get<int>() : -999;
+            if (got_cap != cap || got_budget != budget) {
+                throw std::runtime_error(std::string(path) + ": " + what + ": expected " + key + " " + std::to_string(cap) +
+                    " and reasoning budget " + std::to_string(budget) + ", got " + std::to_string(got_cap) + " and " +
+                    std::to_string(got_budget));
+            }
+        };
+        // below the honor line: raised to the floor, the budget unchanged
+        expect("cap 400",    parse({ { "max_tokens", 400 } }, 4096), "max_tokens", 24576, 20480);
+        expect("cap 4095",   parse({ { "max_tokens", 4095 } }, 4096), "max_tokens", 24576, 20480);
+        // at or above the honor line and below the floor: kept, the budget = cap - 1024
+        expect("cap 4096",   parse({ { "max_tokens", 4096 } }, 4096), "max_tokens", 4096, 3072);
+        expect("cap 8192",   parse({ { "max_tokens", 8192 } }, 4096), "max_tokens", 8192, 7168);
+        expect("cap 8192 (max_completion_tokens)", parse({ { "max_completion_tokens", 8192 } }, 4096), "max_completion_tokens", 8192, 7168);
+        expect("cap 23000",  parse({ { "max_tokens", 23000 } }, 4096), "max_tokens", 23000, 20480);
+        // a smaller client budget stays; a larger one is cut
+        expect("cap 8192 + client budget 1000",  parse({ { "max_tokens", 8192 }, { "reasoning_budget_tokens", 1000 } }, 4096), "max_tokens", 8192, 1000);
+        expect("cap 8192 + client budget 16000", parse({ { "max_tokens", 8192 }, { "reasoning_budget_tokens", 16000 } }, 4096), "max_tokens", 8192, 7168);
+        // at or above the floor: no change
+        expect("cap 32000",  parse({ { "max_tokens", 32000 } }, 4096), "max_tokens", 32000, 20480);
+        // honor off: the old behaviour (every cap below the floor is raised)
+        expect("honor off, cap 8192", parse({ { "max_tokens", 8192 } }, 0), "max_tokens", 24576, 20480);
+        // thinking off: the cap is the client's, as before
+        {
+            auto p = parse({ { "max_tokens", 400 } }, 4096, /* thinking= */ false);
+            if (p.at("max_tokens").get<int>() != 400) {
+                throw std::runtime_error(std::string(path) + ": thinking off: max_tokens 400 was changed");
+            }
+        }
+    }
+    std::cout << "[chat] reasoning max-tokens floor / honor: PASS" << std::endl;
+}
+
 static void test_developer_role_to_system_workaround() {
     LOG_DBG("%s\n", __func__);
 
@@ -7353,6 +7410,7 @@ int main(int argc, char ** argv) {
         test_tool_choice_required_none_bounded();
         test_reasoning_effort_caps();
         test_reasoning_budget_tokens_per_request();
+        test_reasoning_max_tokens_honor();
         test_reasoning_budget_message_per_request();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';

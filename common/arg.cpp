@@ -3773,6 +3773,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_MAX_TOKENS_FLOOR"));
     add_opt(common_arg(
+        {"--reasoning-max-tokens-honor"}, "N",
+        "with thinking on and --reasoning-max-tokens-floor set: a client max_tokens of N or more (and below the floor)\n"
+        "is kept, and the reasoning budget of that request becomes max_tokens - 1024, so the thinking ends in time and\n"
+        "the answer has room. Smaller caps are still raised to the floor. 0 = off (default)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.reasoning_max_tokens_honor = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_REASONING_MAX_TOKENS_HONOR"));
+    add_opt(common_arg(
         {"--reasoning-preserve"},
         {"--no-reasoning-preserve"},
         "preserve reasoning trace in the full history, not just the last assistant message (default: template default)\n"
