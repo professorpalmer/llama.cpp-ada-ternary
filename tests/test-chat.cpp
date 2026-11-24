@@ -6836,15 +6836,13 @@ static void test_tool_choice_required_none_bounded() {
             inputs.tool_choice      = COMMON_CHAT_TOOL_CHOICE_REQUIRED;
             inputs.enable_thinking  = thinking;
             inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+            const std::string where = std::string(path) + (thinking ? " (thinking)" : "");
 
             auto params = common_chat_templates_apply(tmpls.get(), inputs);
             if (params.grammar.empty() || params.grammar_lazy) {
-                throw std::runtime_error(std::string(path) + ": required: expected a non-lazy grammar");
+                throw std::runtime_error(where + ": required: expected a non-lazy grammar");
             }
-            const std::string think = thinking ? "The user greets me.
-</think>
-
-" : "";
+            const std::string think = params.generation_prompt + (thinking ? "The user greets me.\n</think>\n\n" : "");
             std::string text;
             while (text.size() < 1100) {
                 text += "Hi there! How can I help you today? ";
@@ -6853,47 +6851,33 @@ static void test_tool_choice_required_none_bounded() {
             {
                 auto grammar = build_grammar(params.grammar);
                 auto res     = match_string_detailed(think + text, grammar.get());
-                if (res.success || res.incomplete || res.matched_bytes > think.size() + 1024) {
-                    throw std::runtime_error(std::string(path) + (thinking ? " (thinking)" : "") +
-                        ": required: a text of " + std::to_string(text.size()) + " characters with no call was not rejected"
-                        " within 1024 characters (matched " + std::to_string(res.matched_bytes) + " bytes, incomplete " +
-                        std::to_string(res.incomplete) + ")");
+                if (res.success || res.incomplete || res.matched_bytes < think.size() + 100 || res.matched_bytes > think.size() + 1024) {
+                    throw std::runtime_error(where + ": required: a text of " + std::to_string(text.size()) +
+                        " characters with no call was not rejected after a preamble of 100 to 1024 characters (matched " +
+                        std::to_string(res.matched_bytes) + " bytes, incomplete " + std::to_string(res.incomplete) + ")");
                 }
             }
             // a short preamble + a call: accepted
             {
                 auto grammar = build_grammar(params.grammar);
                 auto res     = match_string_detailed(think +
-                    "Let me check the weather.
-"
-                    "<tool_call>
-<function=get_weather>
-<parameter=city>
-Izmir
-</parameter>
-</function>
-</tool_call>",
+                    "Let me check the weather.\n"
+                    "<tool_call>\n<function=get_weather>\n<parameter=city>\nIzmir\n</parameter>\n</function>\n</tool_call>",
                     grammar.get());
                 if (!res.success) {
-                    throw std::runtime_error(std::string(path) + (thinking ? " (thinking)" : "") +
-                        ": required: a short preamble + a call was rejected at byte " + std::to_string(res.matched_bytes) +
-                        " (expected " + res.expected_description + ")");
+                    throw std::runtime_error(where + ": required: a short preamble + a call was rejected at byte " +
+                        std::to_string(res.matched_bytes) + " (expected " + res.expected_description + ")");
                 }
             }
             // a call with no preamble: accepted
             {
                 auto grammar = build_grammar(params.grammar);
                 auto res     = match_string_detailed(think +
-                    "<tool_call>
-<function=python>
-<parameter=code>
-print(1)
-</parameter>
-</function>
-</tool_call>",
+                    "<tool_call>\n<function=python>\n<parameter=code>\nprint(1)\n</parameter>\n</function>\n</tool_call>",
                     grammar.get());
                 if (!res.success) {
-                    throw std::runtime_error(std::string(path) + ": required: a call with no preamble was rejected");
+                    throw std::runtime_error(where + ": required: a call with no preamble was rejected at byte " +
+                        std::to_string(res.matched_bytes));
                 }
             }
 
@@ -6901,15 +6885,15 @@ print(1)
             inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_NONE;
             auto none          = common_chat_templates_apply(tmpls.get(), inputs);
             if (none.prompt.find("get_weather") != std::string::npos || none.prompt.find("<tools>") != std::string::npos) {
-                throw std::runtime_error(std::string(path) + ": none: the prompt shows the tool definitions");
+                throw std::runtime_error(where + ": none: the prompt shows the tool definitions");
             }
             if (!none.grammar.empty()) {
-                throw std::runtime_error(std::string(path) + ": none: expected no grammar");
+                throw std::runtime_error(where + ": none: expected no grammar");
             }
             inputs.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
             auto aut           = common_chat_templates_apply(tmpls.get(), inputs);
             if (aut.prompt.find("get_weather") == std::string::npos) {
-                throw std::runtime_error(std::string(path) + ": auto: the prompt does not show the tool definitions");
+                throw std::runtime_error(where + ": auto: the prompt does not show the tool definitions");
             }
         }
     }
