@@ -1280,7 +1280,19 @@ static common_chat_params common_chat_params_init_qwen3_coder(const common_chat_
                 // order provided.
                 auto args = p.permute("tool-" + name + "-args", required_args);
                 if (!optional_args.empty()) {
-                    args = args + p.zero_or_more(p.choice(optional_args));
+                    if (required_args.empty()) {
+                        args = args + p.zero_or_more(p.choice(optional_args));
+                    } else {
+                        // Optional arguments may also come before or between the required ones (pi's bash
+                        // `timeout` before `command`): a call that took them only after every required one did
+                        // not match and was dropped whole, with no content. Each required argument still once.
+                        auto opt_args = p.rule("tool-" + name + "-opt-args", p.zero_or_more(p.choice(optional_args)));
+                        std::vector<common_peg_parser> opt_then_required;
+                        for (const auto & req : required_args) {
+                            opt_then_required.push_back(opt_args + req);
+                        }
+                        args = p.permute("tool-" + name + "-args", opt_then_required) + opt_args;
+                    }
                 }
 
                 auto func = p.tool(p.tool_open("<function=" + p.tool_name(p.literal(name)) + ">\n") +
