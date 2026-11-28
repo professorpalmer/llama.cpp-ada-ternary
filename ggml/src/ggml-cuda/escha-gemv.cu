@@ -1,6 +1,10 @@
 #include "escha-gemv.cuh"
 #include "unary.cuh"
 
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
 // Small-batch path of ggml_escha_mul_mat: the GEMV kernel of exllamav3 (exl3/quant/exl3_gemv_kernel.cuh, MIT, Copyright (c) 2025 Turboderp).
 //
 //   y = T128(T128(x * rin) @ decode(code)) * rout
@@ -471,8 +475,23 @@ bool ggml_cuda_escha_gemv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         IC, n_rows, (int) x->ne[1], x->nb[1], x->nb[2]);
     CUDA_CHECK(cudaGetLastError());
 
+    // GGML_ESCHA_GEMV_SPLIT_OC=a,b,...: with the default (fused) config, take split for these output widths only (same bits;
+    // split helps where the fused grid OC/128 leaves a wave tail, and costs the extra had_out launch elsewhere)
+    static const std::vector<int> split_oc = [] {
+        std::vector<int> v;
+        const char * e = getenv("GGML_ESCHA_GEMV_SPLIT_OC");
+        for (const char * q = e; q && *q; ) {
+            v.push_back(atoi(q));
+            q = strchr(q, ',');
+            q = q ? q + 1 : nullptr;
+        }
+        return v;
+    }();
     // exllamav3 on Ada (exl3_gemv_cfg): narrow up to n = 8192, wide above
-    const int cfg = cfg_env != CFG_EXL3 ? cfg_env : OC <= 8192 ? CFG_NARROW : CFG_WIDE;
+    int cfg = cfg_env != CFG_EXL3 ? cfg_env : OC <= 8192 ? CFG_NARROW : CFG_WIDE;
+    if (cfg == CFG_FUSED && std::find(split_oc.begin(), split_oc.end(), OC) != split_oc.end()) {
+        cfg = CFG_SPLIT;
+    }
     const bool fuse = cfg == CFG_FUSED;
     ggml_cuda_pool_alloc<float> mid(ctx.pool());
     if (!fuse) {
