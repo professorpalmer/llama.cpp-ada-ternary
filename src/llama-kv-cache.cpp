@@ -165,6 +165,7 @@ llama_kv_cache::llama_kv_cache(
     const bool is_mla = hparams.is_mla();
 
     const uint32_t tier_cells = GGML_PAD(n_kv_vram_cells, n_pad);
+    uint32_t n_tier_bufs = 0; // tiered buffers so far, in layer order (the CUDA backend alternates staging sets by it)
     if (tier_cells > 0 && tier_cells < kv_size) {
         LLAMA_LOG_INFO("%s: tiered KV: cells [0, %u) in VRAM, [%u, %u) in host memory\n",
                 __func__, tier_cells, tier_cells, kv_size);
@@ -244,7 +245,7 @@ llama_kv_cache::llama_kv_cache(
                 }
                 if (fn && dev_idx >= 0) {
                     char tag[32];
-                    snprintf(tag, sizeof(tag), "kv%p_l%u", (void *) this, il);
+                    snprintf(tag, sizeof(tag), "kv%p_l%u_o%u", (void *) this, il, n_tier_bufs++);
                     ggml_backend_buffer_type_t tb = fn(dev_idx, (double) tier_cells / (double) kv_size, 2, tag);
                     if (tb) {
                         buft = tb;
