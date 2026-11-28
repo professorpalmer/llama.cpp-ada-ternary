@@ -435,14 +435,17 @@ bool ggml_cuda_escha_gemv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const char * e = getenv("GGML_ESCHA_GEMV");
         return e == nullptr || atoi(e) != 0;
     }();
-    // for experiments: narrow and wide are the two blocks of exllamav3, exl3 is its choice between them
-    enum { CFG_FUSED, CFG_NARROW, CFG_WIDE, CFG_EXL3 };
+    // for experiments: narrow and wide are the two blocks of exllamav3, exl3 is its choice between them.
+    // split: the fused kernel's math per column (WNT 2, S 8, same fold cadence and k-split reduction order) in blocks of 32
+    // columns (256 threads, OC/32 blocks) plus had_out, which applies the same had_ff_r_128_inner as the fused epilogue:
+    // same bits as fused, smaller blocks against the wave tail of the 1024-thread fused blocks (one per SM).
+    enum { CFG_FUSED, CFG_NARROW, CFG_WIDE, CFG_EXL3, CFG_SPLIT };
     static const int cfg_env = [] () -> int {
         const char * e = getenv("GGML_ESCHA_GEMV_CFG");
         if (e == nullptr) {
             return CFG_FUSED;
         }
-        return strcmp(e, "narrow") == 0 ? CFG_NARROW : strcmp(e, "wide") == 0 ? CFG_WIDE : strcmp(e, "exl3") == 0 ? CFG_EXL3 : CFG_FUSED;
+        return strcmp(e, "narrow") == 0 ? CFG_NARROW : strcmp(e, "wide") == 0 ? CFG_WIDE : strcmp(e, "exl3") == 0 ? CFG_EXL3 : strcmp(e, "split") == 0 ? CFG_SPLIT : CFG_FUSED;
     }();
 
     const int K  = code->ne[0]/16;
@@ -490,6 +493,8 @@ bool ggml_cuda_escha_gemv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #define ESCHA_GEMV_LAUNCH(bits, mm) \
         if (cfg == CFG_FUSED) { \
             launch(escha_gemv_kernel<bits, mm, 2, 8, true>, OC/128, 1024); \
+        } else if (cfg == CFG_SPLIT) { \
+            launch(escha_gemv_kernel<bits, mm, 2, 8, false>, OC/32, 256); \
         } else if (cfg == CFG_NARROW) { \
             launch(escha_gemv_kernel<bits, mm, 2, 16, false>, OC/32, 512); \
         } else { \
