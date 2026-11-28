@@ -2072,6 +2072,17 @@ static void ggml_cuda_tier_graph_begin(ggml_backend_cuda_context & ctx, ggml_cud
                 ts.ahead = false;
             }
         }
+        {
+            // once per state: say whether the look-ahead runs (two staging sets that alternate along the attention ops)
+            static int logged = -1;
+            bool two = false;
+            for (int x : ts.set) { two = two || x != 0; }
+            if (two && logged != (int) ts.ahead) {
+                GGML_LOG_WARN("%s: tier prefetch: two staging sets, look-ahead %s (%zu attention ops)\n", __func__,
+                    ts.ahead ? "on" : "off (sets do not alternate)", ts.fa.size());
+                logged = (int) ts.ahead;
+            }
+        }
         if (!ts.ahead) {
             // one set at a time (the old pipeline); an op of set 1 must still wait for the readers of set 0 and 1
             std::fill(ts.set.begin(), ts.set.end(), 0);
