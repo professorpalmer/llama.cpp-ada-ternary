@@ -950,6 +950,12 @@ struct ggml_cuda_tier_state {
     bool        inflight[2] = { false, false };     // a prefetch into set s was queued and the main stream has not waited for it
     cudaEvent_t read[2]     = { nullptr, nullptr }; // main stream: the last attention op that read set s is done
     cudaEvent_t copied[2]   = { nullptr, nullptr }; // prefetch stream: the copy into set s is done
+    // GGML_CUDA_KV_TIER_STAGING_AHEAD: one shared staging set for the rest of each host run, two small head sets
+    // (the first bytes of each host run) that the attention ops take in turn; set[] is all 0 then, hset[k] is the
+    // head set of fa[k]. The head of op k+2 is copied while op k+1 reads (inflight[1]/copied[1] track head copies).
+    bool        partial  = false;
+    std::vector<int> hset;
+    cudaEvent_t read_head[2] = { nullptr, nullptr }; // main stream: the last attention op that read head set h is done
 };
 static std::mutex g_tier_state_mutex;
 static std::unordered_map<const ggml_backend_cuda_context *, ggml_cuda_tier_state> g_tier_states;
@@ -973,6 +979,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
                 }
                 if (it->second.copied[s] != nullptr) {
                     CUDA_CHECK(cudaEventDestroy(it->second.copied[s]));
+                }
+                if (it->second.read_head[s] != nullptr) {
+                    CUDA_CHECK(cudaEventDestroy(it->second.read_head[s]));
                 }
             }
             g_tier_states.erase(it);
@@ -1294,14 +1303,15 @@ struct ggml_cuda_tier_entry {
     CUdeviceptr va, va2;
     size_t      total;
     std::vector<std::pair<size_t, size_t>> host_runs; // (offset, length) of the host-backed runs
-    int         set = 0;                              // staging set of the alias (GGML_CUDA_KV_TIER_STAGING_SETS)
+    int         set = 0;                              // staging set of the alias (GGML_CUDA_KV_TIER_STAGING_SETS), head set with head > 0
+    size_t      head = 0;                             // GGML_CUDA_KV_TIER_STAGING_AHEAD: bytes at the start of each host run in a head set
 };
 static std::mutex                        g_tier_mutex;
 static std::vector<ggml_cuda_tier_entry> g_tier_entries;
 
-static void ggml_cuda_tier_register(CUdeviceptr va, CUdeviceptr va2, size_t total, const std::vector<std::pair<size_t, size_t>> & host_runs, int set) {
+static void ggml_cuda_tier_register(CUdeviceptr va, CUdeviceptr va2, size_t total, const std::vector<std::pair<size_t, size_t>> & host_runs, int set, size_t head) {
     std::lock_guard<std::mutex> lock(g_tier_mutex);
-    g_tier_entries.push_back({ va, va2, total, host_runs, set });
+    g_tier_entries.push_back({ va, va2, total, host_runs, set, head });
 }
 
 static void ggml_cuda_tier_unregister(CUdeviceptr va) {
@@ -1731,6 +1741,8 @@ static ggml_backend_buffer_t ggml_backend_cuda_tier_alloc(ggml_backend_buffer_ty
     CUdeviceptr va2 = 0;
     std::vector<std::pair<size_t, size_t>> host_runs;
     int stage_set = 0;
+    size_t stage_head = 0;
+    std::vector<std::pair<CUdeviceptr, size_t>> maps2; // mappings of the alias (a host run with a head set has two)
     {
         static const bool staging_on = [] { const char * e = getenv("GGML_CUDA_KV_TIER_STAGING"); return !e || atoi(e) != 0; }();
         // a tag that starts with "nostage" (the two-stage head's exact rows): no alias, the kernels read the pages in place
@@ -1739,6 +1751,10 @@ static ggml_backend_buffer_t ggml_backend_cuda_tier_alloc(ggml_backend_buffer_ty
         // allocated in layer order) take them in turn, so the prefetch of attention op k+1 can copy while op k still reads
         // its set (ggml_cuda_tier_fa_end). Costs one more set of staging VRAM. Unset or 1: one shared set as before.
         static const int staging_sets = [] { const char * e = getenv("GGML_CUDA_KV_TIER_STAGING_SETS"); return e && atoi(e) >= 2 ? 2 : 1; }();
+        // GGML_CUDA_KV_TIER_STAGING_AHEAD=<MiB>: partial look-ahead. The first <MiB> (rounded up to the page size) of each
+        // host run sit in one of two small head sets (layers take them in turn), the rest in one shared set that is that
+        // much smaller. Costs <MiB> of VRAM per host run instead of a whole second set. Takes precedence over STAGING_SETS.
+        static const size_t staging_ahead = [] { const char * e = getenv("GGML_CUDA_KV_TIER_STAGING_AHEAD"); return e && atoi(e) > 0 ? (size_t) atoi(e) << 20 : (size_t) 0; }();
         std::string stage_key = ggml_cuda_tier_staging_key(bctx->name);
         if (staging) {
             static std::mutex m_sets;
@@ -1749,17 +1765,43 @@ static ggml_backend_buffer_t ggml_backend_cuda_tier_alloc(ggml_backend_buffer_ty
             const size_t o = bctx->name.rfind("_o");
             const int ord = o != std::string::npos ? atoi(bctx->name.c_str() + o + 2) : n_bufs[stage_key];
             n_bufs[stage_key]++;
-            stage_set = ord % staging_sets;
-            if (stage_set > 0) {
-                stage_key += "#" + std::to_string(stage_set);
+            if (staging_ahead > 0) {
+                stage_set  = ord % 2;
+                stage_head = GGML_PAD(staging_ahead, gran);
+            } else {
+                stage_set = ord % staging_sets;
+                if (stage_set > 0) {
+                    stage_key += "#" + std::to_string(stage_set);
+                }
             }
         }
         if (staging && cuMemAddressReserve(&va2, total, gran, 0, 0) == CUDA_SUCCESS) {
             bool ok = true;
             int  ih = 0;
-            std::vector<CUdeviceptr> mapped;
+            auto map2 = [&](size_t off, size_t len, CUmemGenericAllocationHandle h) {
+                if (cuMemMap(va2 + off, len, 0, h, 0) != CUDA_SUCCESS) {
+                    return false;
+                }
+                maps2.push_back({ va2 + off, len });
+                return true;
+            };
             for (auto & rr : runs) {
                 const size_t off = rr.ptr - va;
+                if (rr.staged && stage_head > 0) {
+                    // head of the run in head set stage_set, rest in the shared rest set
+                    const size_t hl = std::min(stage_head, rr.len);
+                    CUmemGenericAllocationHandle hh, rh;
+                    if (!ggml_cuda_tier_staging_handle(physical, stage_key + "#h" + std::to_string(stage_set), ih, hl, &hh) ||
+                            !map2(off, hl, hh) ||
+                            (rr.len > hl && (!ggml_cuda_tier_staging_handle(physical, stage_key + "#r", ih, rr.len - hl, &rh) ||
+                                             !map2(off + hl, rr.len - hl, rh)))) {
+                        ok = false;
+                        break;
+                    }
+                    ih++;
+                    host_runs.push_back({ off, rr.len });
+                    continue;
+                }
                 CUmemGenericAllocationHandle h = rr.h;
                 if (rr.staged) {
                     CUmemGenericAllocationHandle bh;
@@ -1770,17 +1812,17 @@ static ggml_backend_buffer_t ggml_backend_cuda_tier_alloc(ggml_backend_buffer_ty
                     h = bh;
                     host_runs.push_back({ off, rr.len });
                 }
-                if (cuMemMap(va2 + off, rr.len, 0, h, 0) != CUDA_SUCCESS) {
+                if (!map2(off, rr.len, h)) {
                     ok = false;
                     break;
                 }
-                mapped.push_back(va2 + off);
             }
             ok = ok && cuMemSetAccess(va2, total, &ad, 1) == CUDA_SUCCESS;
             if (!ok) {
-                for (size_t i = 0; i < mapped.size(); ++i) {
-                    cuMemUnmap(mapped[i], runs[i].len);
+                for (auto & m : maps2) {
+                    cuMemUnmap(m.first, m.second);
                 }
+                maps2.clear();
                 cuMemAddressFree(va2, total);
                 va2 = 0;
                 host_runs.clear();
@@ -1791,20 +1833,20 @@ static ggml_backend_buffer_t ggml_backend_cuda_tier_alloc(ggml_backend_buffer_ty
                 for (auto & hr : host_runs) {
                     cuMemsetD8(va2 + hr.first, 0, hr.second);
                 }
-                ggml_cuda_tier_register(va, va2, total, host_runs, stage_set);
+                ggml_cuda_tier_register(va, va2, total, host_runs, stage_set, stage_head);
             }
         }
     }
 
     ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, (void *) va);
-    ctx->release = [runs, va, va2, total, device]() {
+    ctx->release = [runs, maps2, va, va2, total, device]() {
         ggml_cuda_set_device(device);
         cudaDeviceSynchronize();
         ggml_cuda_tier_span_unregister(va);
         if (va2) {
             ggml_cuda_tier_unregister(va);
-            for (auto & rr : runs) {
-                cuMemUnmap(va2 + (rr.ptr - va), rr.len);
+            for (auto & m : maps2) {
+                cuMemUnmap(m.first, m.second);
             }
             cuMemAddressFree(va2, total);
         }
@@ -1964,10 +2006,13 @@ static __global__ void k_tier_write_back(const char * __restrict__ alias, char *
     }
 }
 
-// copy the host-backed bytes of [lo, hi) (offsets in the tiered buffer) into the staging alias
-static void ggml_cuda_tier_copy_range(const ggml_cuda_tier_entry * e, size_t lo, size_t hi, cudaStream_t stream) {
+// copy the host-backed bytes of [lo, hi) (offsets in the tiered buffer) into the staging alias; part 1: only the
+// head of each host run (e->head bytes), part 2: only the rest, 0: all
+static void ggml_cuda_tier_copy_range(const ggml_cuda_tier_entry * e, size_t lo, size_t hi, cudaStream_t stream, int part = 0) {
     for (auto & hr : e->host_runs) {
-        const size_t a = std::max(lo, hr.first), b = std::min(hi, hr.first + hr.second);
+        const size_t hs = hr.first + std::min(e->head, hr.second);
+        const size_t ra = part == 2 ? hs : hr.first, rb = part == 1 ? hs : hr.first + hr.second;
+        const size_t a = std::max(lo, ra), b = std::min(hi, rb);
         if (a < b) {
             CUDA_CHECK(cudaMemcpyAsync((void *) (e->va2 + a), (const void *) (e->va + a), b - a, cudaMemcpyDeviceToDevice, stream));
         }
@@ -1984,19 +2029,23 @@ static void ggml_cuda_tier_wait(ggml_backend_cuda_context & ctx, ggml_cuda_tier_
     }
 }
 
-static void ggml_cuda_tier_prefetch(ggml_backend_cuda_context & ctx, ggml_cuda_tier_state & ts, size_t k) {
+// part 0: the whole copy of fa[k] into its set; with partial look-ahead part 1: the heads into head set hset[k]
+// (after the op that last read that head set), part 2: the rest into the shared set (after the previous op)
+static void ggml_cuda_tier_prefetch(ggml_backend_cuda_context & ctx, ggml_cuda_tier_state & ts, size_t k, int part = 0) {
     const ggml_tensor * fa = ts.fa[k];
-    const int set = ts.set[k];
+    const int set = part == 1 ? 1 : ts.set[k];
     cudaStream_t side = ctx.stream(ctx.device, GGML_CUDA_MAX_STREAMS - 1);
-    CUDA_CHECK(cudaStreamWaitEvent(side, ts.read[set], 0));
+    CUDA_CHECK(cudaStreamWaitEvent(side, part == 1 ? ts.read_head[ts.hset[k]] : ts.read[ts.set[k]], 0));
     for (int s = 1; s <= 2; ++s) {
         const ggml_tensor * t = fa->src[s];
         const ggml_cuda_tier_entry * e = ggml_cuda_tier_find(t->data);
         if (e) {
             const size_t lo = (CUdeviceptr) t->data - e->va;
-            ggml_cuda_tier_copy_range(e, lo, std::min(e->total, lo + ggml_nbytes(t)), side);
+            ggml_cuda_tier_copy_range(e, lo, std::min(e->total, lo + ggml_nbytes(t)), side, part);
         }
     }
+    // head copies record copied[1] only so that a full wait (pipeline stop, graph end) also covers them; the op itself
+    // waits for copied[0], recorded after its rest copy, which the side stream runs after its head copy
     CUDA_CHECK(cudaEventRecord(ts.copied[set], side));
     ts.inflight[set] = true;
 }
@@ -2006,7 +2055,9 @@ static void ggml_cuda_tier_graph_begin(ggml_backend_cuda_context & ctx, ggml_cud
     ts.rd_next = 0;
     ts.fa.clear();
     ts.set.clear();
+    ts.hset.clear();
     ts.ahead = false;
+    ts.partial = false;
     ts.next = 0;
     static const bool redirect_on = [] {
         const char * v = getenv("GGML_CUDA_KV_TIER_REDIRECT");
@@ -2063,13 +2114,29 @@ static void ggml_cuda_tier_graph_begin(ggml_backend_cuda_context & ctx, ggml_cud
     if (!ts.fa.empty()) {
         // staging set of each op (of its K; V must be in the same set); look ahead only when the sets alternate
         ts.ahead = ts.fa.size() > 1;
+        bool heads = true; // every op's K and V have head sets (GGML_CUDA_KV_TIER_STAGING_AHEAD)
         for (size_t k = 0; k < ts.fa.size(); ++k) {
             const ggml_cuda_tier_entry * ek = ggml_cuda_tier_find(ts.fa[k]->src[1]->data);
             const ggml_cuda_tier_entry * ev = ggml_cuda_tier_find(ts.fa[k]->src[2]->data);
             const int sk = ek ? ek->set : 0, sv = ev ? ev->set : sk;
             ts.set.push_back(sk);
+            heads = heads && ek && ev && ek->head > 0 && ev->head > 0;
             if (sk != sv || (k > 0 && sk == ts.set[k - 1])) {
                 ts.ahead = false;
+            }
+        }
+        if (heads) {
+            // partial look-ahead: one shared rest set (set 0 for every op), head sets alternate; without alternation
+            // the old one-op-at-a-time pipeline (whole copies), which is safe with any head sets
+            ts.partial = ts.ahead;
+            ts.hset = ts.set;
+            std::fill(ts.set.begin(), ts.set.end(), 0);
+            ts.ahead = false;
+            static int logged_p = -1;
+            if (logged_p != (int) ts.partial) {
+                GGML_LOG_WARN("%s: tier prefetch: head sets of %zu MiB, partial look-ahead %s (%zu attention ops)\n", __func__,
+                    (ggml_cuda_tier_find(ts.fa[0]->src[1]->data)->head) >> 20, ts.partial ? "on" : "off (head sets do not alternate)", ts.fa.size());
+                logged_p = (int) ts.partial;
             }
         }
         {
@@ -2092,12 +2159,23 @@ static void ggml_cuda_tier_graph_begin(ggml_backend_cuda_context & ctx, ggml_cud
                 CUDA_CHECK(cudaEventCreateWithFlags(&ts.read[s],   cudaEventDisableTiming));
                 CUDA_CHECK(cudaEventCreateWithFlags(&ts.copied[s], cudaEventDisableTiming));
             }
+            if (ts.read_head[s] == nullptr) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&ts.read_head[s], cudaEventDisableTiming));
+            }
             // work already queued on the main stream can still read the staging buffers
             CUDA_CHECK(cudaEventRecord(ts.read[s], ctx.stream()));
+            CUDA_CHECK(cudaEventRecord(ts.read_head[s], ctx.stream()));
         }
-        ggml_cuda_tier_prefetch(ctx, ts, 0);
-        if (ts.ahead) {
-            ggml_cuda_tier_prefetch(ctx, ts, 1);
+        if (ts.partial) {
+            // side stream: head(0), rest(0), head(1); then at the end of op j: rest(j+1), head(j+2)
+            ggml_cuda_tier_prefetch(ctx, ts, 0, 1);
+            ggml_cuda_tier_prefetch(ctx, ts, 0, 2);
+            ggml_cuda_tier_prefetch(ctx, ts, 1, 1);
+        } else {
+            ggml_cuda_tier_prefetch(ctx, ts, 0);
+            if (ts.ahead) {
+                ggml_cuda_tier_prefetch(ctx, ts, 1);
+            }
         }
     }
 }
@@ -2149,7 +2227,9 @@ static void ggml_cuda_tier_graph_end(ggml_backend_cuda_context & ctx, ggml_cuda_
     ts.rd_next = 0;
     ts.fa.clear();
     ts.set.clear();
+    ts.hset.clear();
     ts.ahead = false;
+    ts.partial = false;
     ts.next = 0;
 }
 
@@ -2177,6 +2257,19 @@ bool ggml_cuda_tier_fa_begin(ggml_backend_cuda_context & ctx, const ggml_tensor 
 void ggml_cuda_tier_fa_end(ggml_backend_cuda_context & ctx) {
     ggml_cuda_tier_state & ts = ggml_cuda_tier_state_of(ctx);
     if (ts.next >= ts.fa.size()) {
+        return;
+    }
+    if (ts.partial) {
+        // this op has read the rest set and its head set: rest of the next op, head of the op after it
+        CUDA_CHECK(cudaEventRecord(ts.read[0], ctx.stream()));
+        CUDA_CHECK(cudaEventRecord(ts.read_head[ts.hset[ts.next]], ctx.stream()));
+        const size_t k = ++ts.next;
+        if (k < ts.fa.size()) {
+            ggml_cuda_tier_prefetch(ctx, ts, k, 2);
+        }
+        if (k + 1 < ts.fa.size()) {
+            ggml_cuda_tier_prefetch(ctx, ts, k + 1, 1);
+        }
         return;
     }
     // this op has read its set: the copy for the op after the next one (two sets) or the next one (one set) may fill it
