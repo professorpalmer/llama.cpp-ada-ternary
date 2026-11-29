@@ -7326,6 +7326,151 @@ static void test_msg_diffs_compute() {
     }
 }
 
+// Kintsugi-27B (tb21-rerun A21, 2026-11-28): a Qwen3-Coder XML tool call whose arguments are not in the schema order
+// (an optional argument before a required one: pi's bash `timeout` before `command`, read `limit` before `path`) was
+// dropped whole and silently: no tool call and no content. The parser took optional arguments only after all the
+// required ones, the call did not match, and the root rule (no end-of-input rule) stopped before it. The grammar is
+// built from the same rule, so it forced the schema order in free generation. Any order must parse (and the grammar
+// must take it), each required argument still once; in-order calls parse as before.
+static common_chat_tool pi_bash_tool{
+    /* .name = */ "bash",
+    /* .description = */ "Execute a bash command in the current working directory.",
+    /* .parameters = */ R"json({"type": "object", "required": ["command"], "properties": {"command": {"type": "string", "description": "Bash command to execute"}, "timeout": {"type": "number", "description": "Timeout in seconds (optional, no default timeout)"}}})json",
+};
+static common_chat_tool pi_read_tool{
+    /* .name = */ "read",
+    /* .description = */ "Read the contents of a file.",
+    /* .parameters = */ R"json({"type": "object", "required": ["path"], "properties": {"path": {"type": "string", "description": "Path to the file to read (relative or absolute)"}, "offset": {"type": "number", "description": "Line number to start reading from (1-indexed)"}, "limit": {"type": "number", "description": "Maximum number of lines to read"}}})json",
+};
+
+static void test_tool_call_argument_order() {
+    struct arg_case {
+        const char * label;
+        std::string  call;      // the raw model text of the call (after the think block)
+        const char * name;      // expected tool name ("" = no tool call expected)
+        const char * args;      // expected arguments (in the written order)
+    };
+    auto xcall = [](const std::string & fn, const std::vector<std::pair<std::string, std::string>> & kv) {
+        std::string s = "<tool_call>\n<function=" + fn + ">\n";
+        for (const auto & [k, v] : kv) {
+            s += "<parameter=" + k + ">\n" + v + "\n</parameter>\n";
+        }
+        return s + "</function>\n</tool_call>";
+    };
+    auto key_order = [](const std::string & args) {   // the "name": keys in the order they are written
+        std::vector<std::string> keys;
+        static const std::regex  key_re("\"([A-Za-z_]+)\"\\s*:");
+        for (auto it = std::sregex_iterator(args.begin(), args.end(), key_re); it != std::sregex_iterator(); ++it) {
+            keys.push_back((*it)[1].str());
+        }
+        return keys;
+    };
+    const std::vector<arg_case> cases = {
+        { "bash command,timeout (schema order)", xcall("bash", { { "command", "ls /app" }, { "timeout", "60" } }), "bash", R"({"command": "ls /app", "timeout": 60})" },
+        { "bash timeout,command (out of order)", xcall("bash", { { "timeout", "60" }, { "command", "ls /app" } }), "bash", R"({"timeout": 60, "command": "ls /app"})" },
+        { "read path,limit (schema order)",      xcall("read", { { "path", "/app/vncshot.py" }, { "limit", "20" } }), "read", R"({"path": "/app/vncshot.py", "limit": 20})" },
+        { "read limit,path (out of order)",      xcall("read", { { "limit", "20" }, { "path", "/app/vncshot.py" } }), "read", R"({"limit": 20, "path": "/app/vncshot.py"})" },
+        { "read offset,path,limit (interleaved)", xcall("read", { { "offset", "5" }, { "path", "/app/vncshot.py" }, { "limit", "20" } }), "read", R"({"offset": 5, "path": "/app/vncshot.py", "limit": 20})" },
+        { "bash command only (schema order)",    xcall("bash", { { "command", "ls /app" } }), "bash", R"({"command": "ls /app"})" },
+    };
+    // the grammar must still refuse a call without its required argument, a required argument twice, an unknown name
+    const std::vector<std::pair<const char *, std::string>> grammar_rejects = {
+        { "bash timeout only (no command)", xcall("bash", { { "timeout", "60" } }) },
+        { "bash command twice",             xcall("bash", { { "command", "ls" }, { "timeout", "60" }, { "command", "pwd" } }) },
+        { "bash unknown parameter",         xcall("bash", { { "cwd", "/app" }, { "command", "ls" } }) },
+    };
+
+    std::vector<std::string> failures;
+    for (const char * path : { "models/templates/Kintsugi-27B.jinja", "models/templates/Qwen3.5-4B.jinja" }) {
+        auto tmpls = read_templates(path);
+        common_chat_templates_inputs inputs;
+        inputs.messages            = { message_user };
+        inputs.tools               = { pi_read_tool, pi_bash_tool };
+        inputs.enable_thinking     = true;
+        inputs.reasoning_format    = COMMON_REASONING_FORMAT_AUTO;
+        inputs.parallel_tool_calls = true;
+        make_peg_parser parser(tmpls.get(), inputs);
+        const std::string think = "Check.\n</think>\n\n";
+
+        for (const auto & c : cases) {
+            // parse: the raw text the model wrote (what the server parses, stream or not)
+            auto msg = parser.parse(think + c.call, false);
+            std::string got = "tool_calls " + std::to_string(msg.tool_calls.size()) + ", content " +
+                              std::to_string(msg.content.size()) + " chars";
+            for (const auto & tc : msg.tool_calls) {
+                got += ", " + tc.name + " " + tc.arguments;
+            }
+            bool ok = msg.tool_calls.size() == 1 && msg.tool_calls[0].name == c.name && msg.content.empty() &&
+                      renormalize_json(msg.tool_calls[0].arguments) == renormalize_json(c.args) &&
+                      // the key order of the arguments is the written order
+                      key_order(msg.tool_calls[0].arguments) == key_order(c.args);
+            // grammar: the call as free generation writes it (the lazy grammar starts at <tool_call>)
+            auto grammar = build_grammar(parser.params_.grammar);
+            auto res     = match_string_detailed(c.call, grammar.get());
+            got += res.success ? "; grammar accepts" : "; grammar REJECTS at byte " + std::to_string(res.matched_bytes);
+            ok = ok && res.success;
+            std::cout << "[chat] arg order " << path << " | " << c.label << ": " << got << (ok ? "  OK" : "  FAIL") << std::endl;
+            if (!ok) {
+                failures.push_back(std::string(path) + ": " + c.label + ": " + got);
+            }
+        }
+        for (const auto & [label, call] : grammar_rejects) {
+            auto grammar = build_grammar(parser.params_.grammar);
+            auto res     = match_string_detailed(call, grammar.get());
+            std::cout << "[chat] arg order " << path << " | grammar must refuse " << label << ": "
+                      << (res.success ? "accepted  FAIL" : "refused  OK") << std::endl;
+            if (res.success) {
+                failures.push_back(std::string(path) + ": grammar accepted " + label);
+            }
+        }
+        // two calls in one turn, the first out of order
+        {
+            auto msg = parser.parse(think + xcall("bash", { { "timeout", "60" }, { "command", "ls /app" } }) + "\n" +
+                                    xcall("read", { { "path", "/app/a.py" } }), false);
+            bool ok = msg.tool_calls.size() == 2 && msg.tool_calls[0].name == "bash" && msg.tool_calls[1].name == "read";
+            std::cout << "[chat] arg order " << path << " | two calls, first out of order: tool_calls "
+                      << msg.tool_calls.size() << (ok ? "  OK" : "  FAIL") << std::endl;
+            if (!ok) {
+                failures.push_back(std::string(path) + ": two calls, first out of order: tool_calls " + std::to_string(msg.tool_calls.size()));
+            }
+        }
+    }
+    if (!failures.empty()) {
+        std::string all;
+        for (const auto & f : failures) {
+            all += "\n  " + f;
+        }
+        throw std::runtime_error("tool call argument order: " + std::to_string(failures.size()) + " failure(s):" + all);
+    }
+
+    // streaming (every prefix), grammar and template reconstruction, through the common PEG test path
+    for (const char * path : { "models/templates/Kintsugi-27B.jinja", "models/templates/Qwen3.5-4B.jinja" }) {
+        auto tst = peg_tester(path);
+        tst.test(xcall("bash", { { "timeout", "60" }, { "command", "ls /app" } }))
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ pi_read_tool, pi_bash_tool })
+            .expect_tool_calls({ { "bash", R"({"timeout": 60, "command": "ls /app"})", {} } })
+            .expect_reconstruction()
+            .run();
+        tst.test(xcall("read", { { "limit", "20" }, { "path", "/app/vncshot.py" } }))
+            .enable_thinking(false)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ pi_read_tool, pi_bash_tool })
+            .expect_tool_calls({ { "read", R"({"limit": 20, "path": "/app/vncshot.py"})", {} } })
+            .expect_reconstruction()
+            .run();
+        tst.test("Check.\n</think>\n\n" + xcall("read", { { "offset", "5" }, { "path", "/app/vncshot.py" }, { "limit", "20" } }))
+            .enable_thinking(true)
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .tools({ pi_read_tool, pi_bash_tool })
+            .expect_reasoning("Check.")
+            .expect_tool_calls({ { "read", R"({"offset": 5, "path": "/app/vncshot.py", "limit": 20})", {} } })
+            .run();
+    }
+    std::cout << "[chat] tool call arguments in any order (Qwen3-Coder XML): PASS" << std::endl;
+}
+
 int main(int argc, char ** argv) {
     bool detailed_debug    = false;
     bool only_run_filtered = false;
@@ -7408,6 +7553,7 @@ int main(int argc, char ** argv) {
         test_deepseek_v4_tool_result_ordering();
         test_template_generation_prompt();
         test_tool_choice_required_none_bounded();
+        test_tool_call_argument_order();
         test_reasoning_effort_caps();
         test_reasoning_budget_tokens_per_request();
         test_reasoning_max_tokens_honor();
