@@ -1762,31 +1762,35 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
     std::vector<uint8_t> state_data_dft;
 
     // check if we can allocate enough memory for the new state
+    // the entry also copies the prompt tokens and every context checkpoint of the slot (a recurrent state each), which
+    // can need as much memory as the state: a failed allocation anywhere here skips the entry instead of an uncaught
+    // std::bad_alloc that ends the process (std::terminate; 0xC0000409 on Windows)
     try {
         state_data_tgt.resize(state_size_tgt);
         state_data_dft.resize(state_size_dft);
-    } catch (const std::bad_alloc & e) {
-        SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
+
+        states.push_back({
+            /*.prompt =*/ {
+                /*.tokens      =*/ prompt.tokens.clone(),
+                /*.checkpoints =*/ prompt.checkpoints,
+            },
+            /*.data   =*/ {
+                /*.main =*/ std::move(state_data_tgt),
+                /*.drft =*/ std::move(state_data_dft),
+            },
+        });
+    } catch (const std::bad_alloc &) {
+        // std::list::push_back has the strong guarantee: on a throw the list is unchanged
+        SRV_WRN("prompt cache: not saved (out of memory: %.0f MiB)\n", state_size_new / (1024.0 * 1024.0));
 
         limit_size = std::max<size_t>(1, 0.4*size());
 
-        SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
+        SRV_DBG(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
 
         update();
 
         return nullptr;
     }
-
-    states.push_back({
-        /*.prompt =*/ {
-            /*.tokens      =*/ prompt.tokens.clone(),
-            /*.checkpoints =*/ prompt.checkpoints,
-        },
-        /*.data   =*/ {
-            /*.main =*/ std::move(state_data_tgt),
-            /*.drft =*/ std::move(state_data_dft),
-        },
-    });
 
     return &states.back();
 }
