@@ -2132,22 +2132,25 @@ static void ggml_cuda_tier_graph_begin(ggml_backend_cuda_context & ctx, ggml_cud
             ts.hset = ts.set;
             std::fill(ts.set.begin(), ts.set.end(), 0);
             ts.ahead = false;
-            static int logged_p = -1;
-            if (logged_p != (int) ts.partial) {
-                GGML_LOG_WARN("%s: tier prefetch: head sets of %zu MiB, partial look-ahead %s (%zu attention ops)\n", __func__,
-                    (ggml_cuda_tier_find(ts.fa[0]->src[1]->data)->head) >> 20, ts.partial ? "on" : "off (head sets do not alternate)", ts.fa.size());
-                logged_p = (int) ts.partial;
+            // once per process and state: with a drafter (MTP) the draft graph (often one attention op, no
+            // alternation) and the main graph change at every step, and a line per change floods the log
+            static bool logged_p[2] = { false, false };
+            if (!logged_p[ts.partial]) {
+                GGML_LOG_WARN("%s: tier prefetch: head sets of %zu MiB, partial look-ahead %s (%zu attention ops; this line once per state)\n", __func__,
+                    (ggml_cuda_tier_find(ts.fa[0]->src[1]->data)->head) >> 20,
+                    ts.partial ? "on" : ts.fa.size() < 2 ? "off (one attention op)" : "off (head sets do not alternate)", ts.fa.size());
+                logged_p[ts.partial] = true;
             }
         }
         {
-            // once per state: say whether the look-ahead runs (two staging sets that alternate along the attention ops)
-            static int logged = -1;
+            // once per process and state: say whether the look-ahead runs (two staging sets that alternate along the attention ops)
+            static bool logged[2] = { false, false };
             bool two = false;
             for (int x : ts.set) { two = two || x != 0; }
-            if (two && logged != (int) ts.ahead) {
-                GGML_LOG_WARN("%s: tier prefetch: two staging sets, look-ahead %s (%zu attention ops)\n", __func__,
+            if (two && !logged[ts.ahead]) {
+                GGML_LOG_WARN("%s: tier prefetch: two staging sets, look-ahead %s (%zu attention ops; this line once per state)\n", __func__,
                     ts.ahead ? "on" : "off (sets do not alternate)", ts.fa.size());
-                logged = (int) ts.ahead;
+                logged[ts.ahead] = true;
             }
         }
         if (!ts.ahead) {
