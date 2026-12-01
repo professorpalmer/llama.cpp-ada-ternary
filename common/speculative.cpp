@@ -2891,9 +2891,11 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_NGRAM_MOD, n_seq)
         , params(params.ngram_mod)
-        , mod(params.ngram_mod.n_match, 4*1024*1024)
+        // T17 2026-12-01: Tabellengroesse per LLAMA_NGRAM_MOD_SIZE_MI (Eintraege in Mi, Standard 4 wie bisher); ohne die Variable unveraendert
+        , mod(params.ngram_mod.n_match, ([]() -> size_t { const char * e = std::getenv("LLAMA_NGRAM_MOD_SIZE_MI"); const long mi = e ? std::strtol(e, nullptr, 10) : 4; return (size_t) (mi > 0 ? mi : 4) * 1024 * 1024; })())
         , verbose(std::getenv("LLAMA_TRACE") != nullptr) {
         static_assert(sizeof(llama_token) == sizeof(common_ngram_mod::entry_t));
+        SPC_INF("ngram-mod table: %zu entries (%.1f MiB)\n", mod.size(), (double) mod.size_bytes() / 1024 / 1024);
 
         SPC_TRC("%s", "adding speculative implementation 'ngram-mod'\n");
         SPC_TRC("- n_match=%d, n_max=%d, n_min=%d\n",
