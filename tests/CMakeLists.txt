@@ -306,6 +306,8 @@ llama_build_and_test(test-thread-safety.cpp ARGS -m "${MODEL_DEST}" -ngl 99 -p "
 set_tests_properties(test-thread-safety PROPERTIES FIXTURES_REQUIRED test-download-model)
 
 llama_build_and_test(test-arg-parser.cpp)
+llama_build_and_test(test-ngram-mod.cpp)
+target_include_directories(test-ngram-mod PRIVATE ${PROJECT_SOURCE_DIR}/common)
 llama_build_and_test(test-mtp-catchup-batch.cpp)
 llama_build_and_test(test-model-resolution.cpp)
 # the test serves its repos from an httplib server, and the library links it privately
