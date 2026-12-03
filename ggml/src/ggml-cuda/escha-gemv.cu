@@ -201,12 +201,63 @@ static __global__ void escha_gemv_swiglu_out(
     }
 }
 
+// GGML_ESCHA_GEMV_FAST=1: cheaper forms of the same arithmetic for the GEMV main kernel only (the exl3 headers stay as they are,
+// the other users of the codebook are not touched). Same bits as the code they replace:
+//  - mcg pair: each product adds its own two halves (HADD2 with swapped halves), then one PRMT packs the two sums, instead of two PRMT
+//    to transpose and one HADD2. The same two fp16 additions, on the FMA pipe instead of the ALU pipe.
+static __device__ __forceinline__ half2 escha_gemv_mcg_pair(uint32_t x0, uint32_t x1) {
+    x0 *= 0xCBAC1FEDu;
+    x1 *= 0xCBAC1FEDu;
+    EXL3_CB_LOP3(x0);
+    EXL3_CB_LOP3(x1);
+    half2_uint32 u0(x0);
+    half2_uint32 u1(x1);
+    const half2 s0 = __hadd2(u0.as_half2, __halves2half2(__high2half(u0.as_half2), __low2half(u0.as_half2)));
+    const half2 s1 = __hadd2(u1.as_half2, __halves2half2(__high2half(u1.as_half2), __low2half(u1.as_half2)));
+    return __lows2half2(s0, s1);
+}
+
+// window extraction of exl3_gemv_ns::dq8_regs_2bits
+static __device__ __forceinline__ void escha_gemv_dq8_2bits(uint32_t a, uint32_t b, int t_offset, FragB & f0, FragB & f1) {
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    b = fshift(b, a, ((~t_offset) & 8) << 1);
+    w7 = b & 0xffff;
+    BFE16_IMM(w6, b, 2);
+    BFE16_IMM(w5, b, 4);
+    BFE16_IMM(w4, b, 6);
+    BFE16_IMM(w3, b, 8);
+    BFE16_IMM(w2, b, 10);
+    BFE16_IMM(w1, b, 12);
+    BFE16_IMM(w0, b, 14);
+    f0[0] = escha_gemv_mcg_pair(w0, w1);
+    f0[1] = escha_gemv_mcg_pair(w2, w3);
+    f1[0] = escha_gemv_mcg_pair(w4, w5);
+    f1[1] = escha_gemv_mcg_pair(w6, w7);
+}
+
+// window extraction of exl3_gemv_ns::dq8_regs_3bits
+static __device__ __forceinline__ void escha_gemv_dq8_3bits(uint32_t a, uint32_t b, int s2, FragB & f0, FragB & f1) {
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    w7 = fshift(b, a, s2);
+    w6 = w7 >> 3;
+    w5 = w6 >> 3;
+    w4 = w5 >> 3;
+    w3 = fshift(b, a, s2 + 12);
+    w2 = w3 >> 3;
+    w1 = w2 >> 3;
+    w0 = w1 >> 3;
+    f0[0] = escha_gemv_mcg_pair(w0 & 0xffff, w1 & 0xffff);
+    f0[1] = escha_gemv_mcg_pair(w2 & 0xffff, w3 & 0xffff);
+    f1[0] = escha_gemv_mcg_pair(w4 & 0xffff, w5 & 0xffff);
+    f1[1] = escha_gemv_mcg_pair(w6 & 0xffff, w7 & 0xffff);
+}
+
 // mid = xh @ decode(code): the main loop of exl3_gemv_kernel (shuffle extraction, mcg codebook, fp16 accumulate folded to fp32).
 // A warp has WNT adjacent n-tiles and 1/S of k. A block has G column groups and S k-splits.
 //   FUSE = false: G = 1, one block per column group as in exllamav3. C is mid [rows][OC].
 //   FUSE = true:  G*WNT*16 = 128. The block has one Hadamard block of the output, it applies T128 and rout and writes dst.
 // MMODE 0 is rows == 1, MMODE 1 is 2 <= rows <= 8.
-template <int bits, int MMODE, int WNT, int S, bool FUSE>
+template <int bits, int MMODE, int WNT, int S, bool FUSE, bool FAST = false>
 static __global__ void __launch_bounds__(32*S*(FUSE ? 8/WNT : 1), S*(FUSE ? 8/WNT : 1) <= 16 ? 2 : 1) escha_gemv_kernel(
         const half     * __restrict__ A,
         const uint16_t * __restrict__ B,
@@ -217,7 +268,8 @@ static __global__ void __launch_bounds__(32*S*(FUSE ? 8/WNT : 1), S*(FUSE ? 8/WN
 #ifdef AMPERE_MMA_AVAILABLE
     constexpr int cb   = 1;   // mcg
     constexpr int G    = FUSE ? 8/WNT : 1;
-    constexpr int PF   = WNT == 2 ? 4 : 2;   // prefetch ring depth
+    // FAST: depth 8 for the 2-bit split form (256 threads), it waits on its loads more than the fused one. A multiple of FOLD.
+    constexpr int PF   = WNT == 2 ? (FAST && bits == 2 && !FUSE ? 8 : 4) : 2;   // prefetch ring depth
     constexpr int FOLD = WNT == 2 ? 4 : 2;   // fp16->fp32 fold cadence (divides PF)
     constexpr int THREADS = 32*S*G;
     constexpr int ROWS  = MMODE == 0 ? 1 : EXL3_GEMV_MAX_M;
@@ -300,68 +352,114 @@ static __global__ void __launch_bounds__(32*S*(FUSE ? 8/WNT : 1), S*(FUSE ? 8/WN
     FragC_h ch[WNT][2] = {};
     float2 acc0[WNT][2] = {};
 
-    for (int ib = 0; ib < myn; ib += PF) {
+    // one k-slice of one warp: take the words from the ring, multiply, fold. Used by both loop forms below.
+#define ESCHA_GEMV_TAKE \
+            uint32_t bw[LOADS]; \
+_Pragma("unroll") \
+            for (int l = 0; l < LOADS; ++l) { \
+                bw[l] = pf[d][l]; \
+            }
+#define ESCHA_GEMV_MMA \
+            /* A fragment: lane covers row lane/4, k pairs (2(lane%4), +1) and (+8, +9) */ \
+            const size_t a_col = (size_t) (ks0 + i)*8 + (lane & 3); \
+            FragB a01, a23; \
+            a01[0] = r0_ok ? A2[a_row0 + a_col] : hzero; \
+            a23[0] = r0_ok ? A2[a_row0 + a_col + 4] : hzero; \
+            a01[1] = hzero; \
+            a23[1] = hzero; \
+_Pragma("unroll") \
+            for (int t = 0; t < WNT; ++t) { \
+                FragB f0, f1; \
+                if constexpr (bits == 2) { \
+                    /* two tiles per loaded word group: tile t lives in lanes (t&1)*16 .. +15 */ \
+                    const uint32_t w = bw[t >> 1]; \
+                    const int base = (t & 1) << 4; \
+                    const uint32_t bwv = __shfl_sync(0xffffffffu, w, base + x_src_b); \
+                    const uint32_t awv = __shfl_sync(0xffffffffu, w, base + x_src_a); \
+                    if constexpr (FAST) { \
+                        escha_gemv_dq8_2bits(awv, bwv, lane << 3, f0, f1); \
+                    } else { \
+                        exl3_gemv_ns::dq8_regs_2bits<cb>(awv, bwv, lane << 3, f0, f1); \
+                    } \
+                } else { \
+                    const uint32_t awv = __shfl_sync(0xffffffffu, bw[t], x_src_a); \
+                    const uint32_t bwv = __shfl_sync(0xffffffffu, bw[t], x_src_b); \
+                    if constexpr (FAST) { \
+                        escha_gemv_dq8_3bits(awv, bwv, x_s2, f0, f1); \
+                    } else { \
+                        exl3_gemv_ns::dq8_regs_3bits<cb>(awv, bwv, x_s2, f0, f1); \
+                    } \
+                } \
+                exl3_gemv_ns::mma_ab_h(a01, a23, f0, ch[t][0]); \
+                exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]); \
+            }
+#define ESCHA_GEMV_FOLD \
+_Pragma("unroll") \
+                for (int t = 0; t < WNT; ++t) { \
+_Pragma("unroll") \
+                    for (int f = 0; f < 2; ++f) { \
+                        acc0[t][f].x += __low2float(ch[t][f][0]); \
+                        acc0[t][f].y += __high2float(ch[t][f][0]); \
+                        ch[t][f][0] = hzero; \
+                    } \
+                }
+#define ESCHA_GEMV_LOAD_NEXT \
+    _Pragma("unroll") \
+    for (int l = 0; l < LOADS; ++l) { \
+        pf[d][l] = ld_b(i + PF, l); \
+    }
+
+    // FAST: every warp has the same number of k-slices and it divides by PF (the usual case: IC 5120, 6144, 17408), so no test per slice
+    // and the last round is peeled off. Same slices in the same order with the same fold points as the generic loop.
+    if (FAST && myn == chunk && chunk >= PF && chunk%PF == 0) {
+        for (int ib = 0; ib < chunk - PF; ib += PF) {
+#pragma unroll
+            for (int d = 0; d < PF; ++d) {
+                const int i = ib + d;
+                ESCHA_GEMV_TAKE
+                ESCHA_GEMV_LOAD_NEXT
+                ESCHA_GEMV_MMA
+                if ((d + 1)%FOLD == 0) {
+                    ESCHA_GEMV_FOLD
+                }
+            }
+        }
 #pragma unroll
         for (int d = 0; d < PF; ++d) {
-            const int i = ib + d;
-            if (i >= myn) {
-                break;
+            const int i = chunk - PF + d;
+            ESCHA_GEMV_TAKE
+            ESCHA_GEMV_MMA
+            if ((d + 1)%FOLD == 0) {
+                ESCHA_GEMV_FOLD
             }
-
-            uint32_t bw[LOADS];
+        }
+    } else {
+        for (int ib = 0; ib < myn; ib += PF) {
 #pragma unroll
-            for (int l = 0; l < LOADS; ++l) {
-                bw[l] = pf[d][l];
-            }
-
-            if (i + PF < myn) {
-#pragma unroll
-                for (int l = 0; l < LOADS; ++l) {
-                    pf[d][l] = ld_b(i + PF, l);
-                }
-            }
-
-            // A fragment: lane covers row lane/4, k pairs (2(lane%4), +1) and (+8, +9)
-            const size_t a_col = (size_t) (ks0 + i)*8 + (lane & 3);
-            FragB a01, a23;
-            a01[0] = r0_ok ? A2[a_row0 + a_col] : hzero;
-            a23[0] = r0_ok ? A2[a_row0 + a_col + 4] : hzero;
-            a01[1] = hzero;
-            a23[1] = hzero;
-
-#pragma unroll
-            for (int t = 0; t < WNT; ++t) {
-                FragB f0, f1;
-                if constexpr (bits == 2) {
-                    // two tiles per loaded word group: tile t lives in lanes (t&1)*16 .. +15
-                    const uint32_t w = bw[t >> 1];
-                    const int base = (t & 1) << 4;
-                    const uint32_t bwv = __shfl_sync(0xffffffffu, w, base + x_src_b);
-                    const uint32_t awv = __shfl_sync(0xffffffffu, w, base + x_src_a);
-                    exl3_gemv_ns::dq8_regs_2bits<cb>(awv, bwv, lane << 3, f0, f1);
-                } else {
-                    const uint32_t awv = __shfl_sync(0xffffffffu, bw[t], x_src_a);
-                    const uint32_t bwv = __shfl_sync(0xffffffffu, bw[t], x_src_b);
-                    exl3_gemv_ns::dq8_regs_3bits<cb>(awv, bwv, x_s2, f0, f1);
+            for (int d = 0; d < PF; ++d) {
+                const int i = ib + d;
+                if (i >= myn) {
+                    break;
                 }
 
-                exl3_gemv_ns::mma_ab_h(a01, a23, f0, ch[t][0]);
-                exl3_gemv_ns::mma_ab_h(a01, a23, f1, ch[t][1]);
-            }
+                ESCHA_GEMV_TAKE
 
-            if ((d + 1)%FOLD == 0 || i + 1 == myn) {
-#pragma unroll
-                for (int t = 0; t < WNT; ++t) {
-#pragma unroll
-                    for (int f = 0; f < 2; ++f) {
-                        acc0[t][f].x += __low2float(ch[t][f][0]);
-                        acc0[t][f].y += __high2float(ch[t][f][0]);
-                        ch[t][f][0] = hzero;
-                    }
+                if (i + PF < myn) {
+                    ESCHA_GEMV_LOAD_NEXT
+                }
+
+                ESCHA_GEMV_MMA
+
+                if ((d + 1)%FOLD == 0 || i + 1 == myn) {
+                    ESCHA_GEMV_FOLD
                 }
             }
         }
     }
+#undef ESCHA_GEMV_TAKE
+#undef ESCHA_GEMV_MMA
+#undef ESCHA_GEMV_FOLD
+#undef ESCHA_GEMV_LOAD_NEXT
 
     // reduction over the k splits. Lane l holds row l/4, cols tile*16 + frag*8 + 2*(l%4) (+1)
     {
@@ -492,6 +590,11 @@ bool ggml_cuda_escha_gemv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (cfg == CFG_FUSED && std::find(split_oc.begin(), split_oc.end(), OC) != split_oc.end()) {
         cfg = CFG_SPLIT;
     }
+    // GGML_ESCHA_GEMV_FAST=1: faster main kernel with the same bits (cuda-kernels followings/11). Only the 2-tile, 8-split forms.
+    static const bool fast = [] {
+        const char * e = getenv("GGML_ESCHA_GEMV_FAST");
+        return e != nullptr && atoi(e) != 0;
+    }();
     const bool fuse = cfg == CFG_FUSED;
     ggml_cuda_pool_alloc<float> mid(ctx.pool());
     if (!fuse) {
@@ -510,7 +613,11 @@ bool ggml_cuda_escha_gemv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         };
 
 #define ESCHA_GEMV_LAUNCH(bits, mm) \
-        if (cfg == CFG_FUSED) { \
+        if (cfg == CFG_FUSED && fast) { \
+            launch(escha_gemv_kernel<bits, mm, 2, 8, true, true>, OC/128, 1024); \
+        } else if (cfg == CFG_SPLIT && fast) { \
+            launch(escha_gemv_kernel<bits, mm, 2, 8, false, true>, OC/32, 256); \
+        } else if (cfg == CFG_FUSED) { \
             launch(escha_gemv_kernel<bits, mm, 2, 8, true>, OC/128, 1024); \
         } else if (cfg == CFG_SPLIT) { \
             launch(escha_gemv_kernel<bits, mm, 2, 8, false>, OC/32, 256); \
